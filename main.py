@@ -13,7 +13,6 @@ from urllib.parse import urlparse
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
-from aiogram.enums import ContentType
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -26,6 +25,9 @@ from aiogram.types import (
     CallbackQuery,
 )
 from cryptography.fernet import Fernet, InvalidToken
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -400,16 +402,17 @@ async def send_rich_chat(
     body: str,
     rows: list[list[tuple]] | None = None,
     media_file_id: str | None = None,
+    media_type: str = "video",
 ) -> None:
     content = body
     if media_file_id:
-        content = '<figure><video src="tg://video?id=media_video"></video></figure><br>' + content
-        media = [
-            InputRichMessageMedia(
-                id="media_video",
-                media=InputMediaVideo(media=media_file_id),
-            )
-        ]
+        if media_type == "document":
+            content = '<figure><tg-document src="tg://document?id=media_video"></tg-document></figure><br>' + content
+            input_media = InputMediaDocument(media=media_file_id)
+        else:
+            content = '<figure><video src="tg://video?id=media_video"></video></figure><br>' + content
+            input_media = InputMediaVideo(media=media_file_id)
+        media = [InputRichMessageMedia(id="media_video", media=input_media)]
     else:
         media = None
     if rows:
@@ -429,6 +432,7 @@ async def render_callback(
     body: str,
     rows: list[list[tuple]] | None = None,
     media_file_id: str | None = None,
+    media_type: str = "video",
 ) -> None:
     await callback.answer()
     if callback.message:
@@ -436,7 +440,7 @@ async def render_callback(
             await callback.message.delete()
         except Exception:
             pass
-    await send_rich_chat(callback.from_user.id, body, rows, media_file_id)
+    await send_rich_chat(callback.from_user.id, body, rows, media_file_id, media_type)
 
 
 async def main_page(message: Message) -> None:
@@ -458,7 +462,7 @@ async def main_page(message: Message) -> None:
         [("👤 Аккаунты", "menu:accounts"), ("💸 Выплата", "menu:payout")],
         [("ℹ️ Правила", "menu:rules")],
     ]
-    await send_page(message, body, rows)
+    await send_rich_chat(message.chat.id, body, rows, HERO_VIDEO_FILE_ID or None)
 
 
 async def accounts_page(chat_id: int) -> None:
@@ -753,7 +757,10 @@ async def notify_admins_submission(submission_id: int) -> None:
     )
     for admin_id in ADMIN_IDS:
         try:
-            await bot.send_video(admin_id, row["proof_file_id"], caption=f"Доказательство к ролику №{submission_id}")
+            if row["proof_type"] == "document":
+                await bot.send_document(admin_id, row["proof_file_id"], caption=f"Доказательство к ролику №{submission_id}")
+            else:
+                await bot.send_video(admin_id, row["proof_file_id"], caption=f"Доказательство к ролику №{submission_id}")
             await send_rich_chat(
                 admin_id,
                 body,
@@ -865,7 +872,7 @@ async def main_page_proxy(chat_id: int) -> None:
         [("👤 Аккаунты", "menu:accounts"), ("💸 Выплата", "menu:payout")],
         [("ℹ️ Правила", "menu:rules")],
     ]
-    await send_rich_chat(chat_id, body, rows)
+    await send_rich_chat(chat_id, body, rows, HERO_VIDEO_FILE_ID or None)
 
 
 @router.callback_query(F.data == "menu:accounts")
@@ -1452,6 +1459,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
                 [("⬅️ К очереди", "admin:submissions")],
             ],
             media_file_id=media_id,
+            media_type=row["proof_type"],
         )
         return
     if action[1] == "approve" and len(action) == 4:
