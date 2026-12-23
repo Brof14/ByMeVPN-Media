@@ -551,12 +551,24 @@ async def rates_page(chat_id: int) -> None:
     if general <= 0 and vpn <= 0:
         rate_text = "<blockquote>Ставки пока не опубликованы. Информация появится здесь после настройки программы.</blockquote>"
     else:
+        rate_rows = [
+            "<table bordered striped compact>",
+            "<tr><th>Просмотры ролика</th><th>Обычный ролик</th><th>Ролик о VPN</th></tr>",
+        ]
+        for views in (10_000, 30_000, 50_000, 100_000, 500_000, 1_000_000):
+            credited = round_views(views)
+            general_amount = (Decimal(credited) / Decimal(1000) * general).quantize(Decimal("0.01"))
+            vpn_amount = (Decimal(credited) / Decimal(1000) * vpn).quantize(Decimal("0.01"))
+            label = f"{views:,}".replace(",", " ")
+            rate_rows.append(
+                f"<tr><td>{label}</td><td>{rub(general_amount)}</td><td>{rub(vpn_amount)}</td></tr>"
+            )
+        rate_rows.append("</table>")
         rate_text = (
-            "<table bordered striped compact>"
-            "<tr><th>Тип ролика</th><th>За 1 000 просмотров</th></tr>"
-            f"<tr><td>Обычный ролик</td><td>{rub(general)}</td></tr>"
-            f"<tr><td>О роликах и VPN</td><td>{rub(vpn)}</td></tr>"
-            "</table>"
+            f"<b>Ставка за 1 000 просмотров:</b> обычный ролик — {rub(general)}; "
+            f"ролик о VPN — {rub(vpn)}.<br><br>"
+            "<b>Примеры выплат по ступеням</b><br>"
+            + "".join(rate_rows)
         )
     body = (
         "<h2>💰 Ставки</h2>"
