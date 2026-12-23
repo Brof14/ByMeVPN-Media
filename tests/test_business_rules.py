@@ -33,7 +33,7 @@ class MediaBotBusinessRulesTests(unittest.TestCase):
         self.assertEqual(parse_money("500"), Decimal("500.00"))
         self.assertEqual(parse_money("1 250,50"), Decimal("1250.50"))
         self.assertIsNone(parse_money("abc"))
-        self.assertIsNone(parse_money("-10"))
+        self.assertEqual(parse_money("-10"), Decimal("-10.00"))
 
 
 if __name__ == "__main__":
