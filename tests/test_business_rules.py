@@ -1,0 +1,40 @@
+import unittest
+from decimal import Decimal
+
+from main import parse_money, platform_from_url, round_views
+
+
+class MediaBotBusinessRulesTests(unittest.TestCase):
+    def test_view_tiers_round_down(self):
+        cases = {
+            10_000: 10_000,
+            33_000: 30_000,
+            50_000: 50_000,
+            50_001: 50_000,
+            99_999: 75_000,
+            100_000: 100_000,
+            999_999: 900_000,
+            1_000_000: 1_000_000,
+            1_499_999: 1_000_000,
+            1_500_000: 1_500_000,
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw_views=raw):
+                self.assertEqual(round_views(raw), expected)
+
+    def test_platform_detection(self):
+        self.assertEqual(platform_from_url("https://www.tiktok.com/@author/video/1"), "TikTok")
+        self.assertEqual(platform_from_url("https://www.instagram.com/reel/abc/"), "Instagram")
+        self.assertEqual(platform_from_url("https://youtube.com/shorts/abc"), "YouTube")
+        self.assertEqual(platform_from_url("https://youtu.be/abc"), "YouTube")
+        self.assertIsNone(platform_from_url("https://example.com/video"))
+
+    def test_money_parsing(self):
+        self.assertEqual(parse_money("500"), Decimal("500.00"))
+        self.assertEqual(parse_money("1 250,50"), Decimal("1250.50"))
+        self.assertIsNone(parse_money("abc"))
+        self.assertIsNone(parse_money("-10"))
+
+
+if __name__ == "__main__":
+    unittest.main()
