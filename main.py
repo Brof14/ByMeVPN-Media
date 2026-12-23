@@ -37,8 +37,10 @@ logging.basicConfig(
 log = logging.getLogger("bymevpn-media")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-BOT_USERNAME = os.getenv("BOT_USERNAME", "ByMeVPNbot").strip().lstrip("@")
+BOT_USERNAME = os.getenv("BOT_USERNAME", "ByMeVPNMediaBot").strip().lstrip("@")
+PRODUCT_BOT_USERNAME = os.getenv("PRODUCT_BOT_USERNAME", "ByMeVPNbot").strip().lstrip("@")
 BRAND_NAME = os.getenv("BRAND_NAME", "ByMeVPN").strip()
+CAMPAIGN_HASHTAG = os.getenv("CAMPAIGN_HASHTAG", "#bymevpn").strip() or "#bymevpn"
 DB_PATH = os.getenv("DB_PATH", "data/media_bot.sqlite3")
 ADMIN_IDS = {
     int(value.strip())
@@ -474,10 +476,7 @@ async def accounts_page(chat_id: int) -> None:
         "SELECT id, platform, profile_url, profile_name FROM accounts WHERE user_id = ? ORDER BY id",
         (chat_id,),
     )
-    referrals = await db_one(
-        "SELECT COUNT(*) AS n FROM authors WHERE referred_by = ?", (chat_id,)
-    )
-    invite_url = f"https://t.me/{BOT_USERNAME}?start=src_u_{author['referral_code']}" if author else ""
+    invite_url = f"https://t.me/{PRODUCT_BOT_USERNAME}?start=ref_{chat_id}" if author else ""
     if accounts:
         items = []
         for item in accounts:
@@ -492,8 +491,7 @@ async def accounts_page(chat_id: int) -> None:
         "<h2>👤 Аккаунты</h2>"
         f"{account_text}<br><br>"
         "<blockquote>🔗 Ссылка для шапки профиля — по желанию.<br>"
-        "Так мы видим, сколько людей пришло от вас, и повышаем ставку авторам, которые приводят аудиторию.</blockquote>"
-        f"<b>Пришло по вашей ссылке:</b> {int(referrals['n'] or 0)}"
+        "Она ведёт в основной бот ByMeVPN. Новые пользователи, пришедшие по вашей ссылке, учитываются реферальной системой сервиса. Авторам, которые приводят аудиторию, можем повышать ставку.</blockquote>"
     )
     if invite_url:
         body += f"<br><code>{esc(invite_url)}</code>"
@@ -602,7 +600,7 @@ async def banners_page(chat_id: int) -> None:
         "✅ По центру, не меньше 25 % экрана<br>"
         "✅ Синий фон убран полностью<br>"
         "✅ Звук баннера оставьте, ускорение — не больше 1,1×<br>"
-        "✅ В описании ролика — хэштег #bymevpn"
+        f"✅ В описании ролика — хэштег {esc(CAMPAIGN_HASHTAG)}"
     )
     rows = [
         [("📱 Цена и пробный · 10 с", "banner:price")],
@@ -661,7 +659,7 @@ RULE_SECTIONS = {
     "2": (
         "🧾 2. Требования к ролику",
         [
-            "2.1 В описании ролика — хэштег #bymevpn.",
+            f"2.1 В описании ролика — хэштег {CAMPAIGN_HASHTAG}.",
             "2.2 Нормальное качество: без пикселей, обрывов, нечитаемого текста и чужих водяных знаков.",
             "2.3 Звук обязателен, озвучку баннера хорошо слышно.",
             "2.4 Чужой материал — только с монтажом и своей подачей. Простой перезалив не принимаем.",
@@ -1300,9 +1298,10 @@ async def payout_request_start(callback: CallbackQuery, state: FSMContext) -> No
         await callback.answer("Пока нет доступного баланса для вывода.", show_alert=True)
         return
     await state.set_state(UserFlow.payout_amount)
+    minimum_text = f"Минимальная сумма: <b>{rub(MIN_PAYOUT_RUB)}</b><br>" if MIN_PAYOUT_RUB > 0 else ""
     await render_callback(
         callback,
-        f"<h2>💸 Запросить выплату</h2>Доступно: <b>{rub(available)}</b><br>Минимальная сумма: <b>{rub(MIN_PAYOUT_RUB)}</b><br><br>Введите сумму в рублях. Можно запросить весь доступный баланс.",
+        f"<h2>💸 Запросить выплату</h2>Доступно: <b>{rub(available)}</b><br>{minimum_text}<br>Введите сумму в рублях. Можно запросить весь доступный баланс.",
         [[("❌ Отмена", "menu:payout")]],
     )
 
