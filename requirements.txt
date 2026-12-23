@@ -1,0 +1,4 @@
+aiogram==3.31.0
+aiosqlite==0.20.0
+python-dotenv==1.2.4
+cryptography==44.0.2
