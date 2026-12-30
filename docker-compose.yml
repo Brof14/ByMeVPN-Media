@@ -2,8 +2,15 @@ services:
   media-bot:
     build: .
     container_name: bymevpn-media-bot
+    init: true
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env
     volumes:
       - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

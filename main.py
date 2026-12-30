@@ -13,10 +13,11 @@ from urllib.parse import urlparse
 
 import aiosqlite
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import (
     InputMediaDocument,
     InputMediaVideo,
@@ -27,6 +28,9 @@ from aiogram.types import (
 )
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
+
+from bot_emojis import emoji, strip_custom_emoji
+from storage import SQLiteStorage
 
 load_dotenv()
 
@@ -72,6 +76,7 @@ class AdminFlow(StatesGroup):
     review_views = State()
     reject_submission = State()
     payout_reject_reason = State()
+    file_id = State()
 
 
 def now_iso() -> str:
@@ -252,10 +257,17 @@ async def ensure_author(user, referral_token: str | None = None) -> None:
     referral_code = secrets.token_urlsafe(8).replace("-", "").replace("_", "")[:10]
     referred_by = None
     if referral_token:
-        ref = await db_one(
-            "SELECT user_id FROM authors WHERE referral_code = ?",
-            (referral_token,),
-        )
+        ref = None
+        if referral_token.isdigit():
+            ref = await db_one(
+                "SELECT user_id FROM authors WHERE user_id = ?",
+                (int(referral_token),),
+            )
+        if not ref:
+            ref = await db_one(
+                "SELECT user_id FROM authors WHERE referral_code = ?",
+                (referral_token,),
+            )
         if ref and int(ref["user_id"]) != user.id:
             referred_by = int(ref["user_id"])
 
@@ -358,6 +370,18 @@ def is_http_url(value: str) -> bool:
         return False
 
 
+def referral_token_from_payload(payload: str) -> str | None:
+    """Parse both primary ByMeVPN ref_<user_id> and legacy Media referral payloads."""
+    value = (payload or "").strip()
+    if value.startswith("ref_") and value[4:].isdigit():
+        return value[4:]
+    if value.startswith("src_u_") and value[6:]:
+        return value[6:]
+    if value.isdigit():
+        return value
+    return None
+
+
 def profile_name_from_url(url: str, platform: str) -> str:
     path = urlparse(url).path.strip("/")
     segment = path.split("/")[0] if path else "profile"
@@ -371,8 +395,8 @@ def profile_name_from_url(url: str, platform: str) -> str:
 def format_status(status: str) -> str:
     return {
         "pending": "⏳ На проверке",
-        "approved": "✅ Принят",
-        "rejected": "❌ Отклонён",
+        "approved": f"{emoji('success')} Принят",
+        "rejected": f"{emoji('error')} Отклонён",
     }.get(status, status)
 
 
@@ -420,10 +444,21 @@ async def send_rich_chat(
         media = None
     if rows:
         content += "<br>" + button_rows(rows)
-    await bot.send_rich_message(
-        chat_id=chat_id,
-        rich_message=InputRichMessage(html=content, media=media),
-    )
+    try:
+        await bot.send_rich_message(
+            chat_id=chat_id,
+            rich_message=InputRichMessage(html=content, media=media),
+        )
+    except TelegramBadRequest as exc:
+        # Premium custom-emoji sending depends on the bot owner's entitlement.
+        # Retry once with the catalog's Unicode fallbacks when Telegram rejects it.
+        if "<tg-emoji " not in content:
+            raise
+        log.warning("Custom emoji rejected by Telegram; retrying with Unicode fallback: %s", exc)
+        await bot.send_rich_message(
+            chat_id=chat_id,
+            rich_message=InputRichMessage(html=strip_custom_emoji(content), media=media),
+        )
 
 
 async def send_page(message: Message, body: str, rows: list[list[tuple]] | None = None) -> None:
@@ -436,8 +471,11 @@ async def render_callback(
     rows: list[list[tuple]] | None = None,
     media_file_id: str | None = None,
     media_type: str = "video",
+    *,
+    answer: bool = True,
 ) -> None:
-    await callback.answer()
+    if answer:
+        await callback.answer()
     if callback.message:
         try:
             await callback.message.delete()
@@ -452,12 +490,12 @@ async def main_page(message: Message) -> None:
     pending = await get_pending_count(user_id)
     accepted = await get_accepted_count(user_id)
     body = (
-        f"<h1>👋 Зарабатывайте на роликах с {esc(BRAND_NAME)}</h1>"
+        f"<h1>{emoji('video')} Зарабатывайте на роликах с {esc(BRAND_NAME)}</h1>"
         "<blockquote>Вставьте наш баннер в свой ролик в TikTok, Reels или Shorts — "
         "получайте вознаграждение за подтверждённые просмотры.</blockquote>"
-        f"<blockquote>👛 К выплате: <b>{rub(available)}</b><br>"
+        f"<blockquote>{emoji('wallet')} К выплате: <b>{rub(available)}</b><br>"
         f"⏳ На проверке: <b>{pending}</b><br>"
-        f"✅ Принято роликов: <b>{accepted}</b></blockquote>"
+        f"{emoji('success')} Принято роликов: <b>{accepted}</b></blockquote>"
     )
     rows = [
         [("✈️ Подать ролик", "submit:start", None, "success"), ("💰 Ставки", "menu:rates")],
@@ -473,7 +511,13 @@ async def accounts_page(chat_id: int) -> None:
         "SELECT referral_code FROM authors WHERE user_id = ?", (chat_id,)
     )
     accounts = await db_all(
-        "SELECT id, platform, profile_url, profile_name FROM accounts WHERE user_id = ? ORDER BY id",
+        """SELECT ac.id, ac.platform, ac.profile_url, ac.profile_name,
+                  COUNT(s.id) AS submission_count
+           FROM accounts ac
+           LEFT JOIN submissions s ON s.account_id = ac.id
+           WHERE ac.user_id = ?
+           GROUP BY ac.id
+           ORDER BY ac.id""",
         (chat_id,),
     )
     invite_url = f"https://t.me/{PRODUCT_BOT_USERNAME}?start=ref_{chat_id}" if author else ""
@@ -488,7 +532,7 @@ async def accounts_page(chat_id: int) -> None:
     else:
         account_text = "Пока нет ни одного. Пришлите ссылку на профиль TikTok, Instagram или YouTube."
     body = (
-        "<h2>👤 Аккаунты</h2>"
+        f"<h2>{emoji('account')} Аккаунты</h2>"
         f"{account_text}<br><br>"
         "<blockquote>🔗 Ссылка для шапки профиля — по желанию.<br>"
         "Она ведёт в основной бот ByMeVPN. Новые пользователи, пришедшие по вашей ссылке, учитываются реферальной системой сервиса. Авторам, которые приводят аудиторию, можем повышать ставку.</blockquote>"
@@ -499,7 +543,11 @@ async def accounts_page(chat_id: int) -> None:
     if len(accounts) < 3:
         rows.append([("➕ Добавить аккаунт", "account:add", None, "success")])
     for item in accounts:
-        rows.append([(f"🗑 Удалить {item['platform']} · {item['profile_name'][:12]}", f"account:delete:{item['id']}", None, "danger")])
+        used_count = int(item["submission_count"] or 0)
+        if used_count == 0:
+            rows.append([(f"🗑 Удалить {item['platform']} · {item['profile_name'][:12]}", f"account:delete:{item['id']}", None, "danger")])
+        else:
+            body += f"<br><i>{esc(item['profile_name'])}: удалить нельзя — {used_count} роликов в истории.</i>"
     rows.append([("⬅️ В меню", "menu:home")])
     await send_rich_chat(chat_id, body, rows)
 
@@ -515,7 +563,7 @@ async def payout_page(chat_id: int) -> None:
         (chat_id,),
     )
     body = (
-        "<h2>💸 Выплата</h2>"
+        f"<h2>{emoji('payout')} Выплата</h2>"
         f"<blockquote>👛 Доступно к выводу: <b>{rub(available)}</b><br>"
         f"⏳ В заявках: <b>{rub(reserved)}</b><br>"
         f"✅ Уже выплачено: <b>{rub(paid)}</b></blockquote>"
@@ -569,7 +617,7 @@ async def rates_page(chat_id: int) -> None:
             + "".join(rate_rows)
         )
     body = (
-        "<h2>💰 Ставки</h2>"
+        f"<h2>{emoji('stats')} Ставки</h2>"
         "<blockquote>Платим один раз за ролик — по просмотрам на момент проверки. "
         "Чем больше подтверждённых просмотров, тем больше сумма.</blockquote>"
         "<b>Как считаем просмотры</b>"
@@ -593,7 +641,7 @@ async def rates_page(chat_id: int) -> None:
 
 async def banners_page(chat_id: int) -> None:
     body = (
-        "<h2>📱 Баннеры</h2>"
+        f"<h2>{emoji('banner')} Баннеры</h2>"
         "<blockquote>Выберите любой — бот пришлёт видео. Вставьте его в ролик: "
         "CapCut → «Наложение» → видео → «Удалить фон» → «Хромакей», цвет — синий.</blockquote>"
         "<b>Требования к вставке</b><br>"
@@ -617,7 +665,7 @@ async def videos_page(chat_id: int) -> None:
         (chat_id,),
     )
     if not items:
-        body = "<h2>🧾 Мои ролики</h2><blockquote>Вы ещё не подавали ролики.</blockquote>"
+        body = f"<h2>{emoji('video')} Мои ролики</h2><blockquote>Вы ещё не подавали ролики.</blockquote>"
         rows = [[("✈️ Подать ролик", "submit:start", None, "success")], [("⬅️ В меню", "menu:home")]]
     else:
         lines = []
@@ -635,7 +683,7 @@ async def videos_page(chat_id: int) -> None:
                 )
             elif item["status"] == "rejected" and item["reject_reason"]:
                 lines[-1] += f"<br>Причина: {esc(item['reject_reason'])}"
-        body = "<h2>🧾 Мои ролики</h2>" + "<br><br>".join(lines)
+        body = f"<h2>{emoji('video')} Мои ролики</h2>" + "<br><br>".join(lines)
         rows = [[("✈️ Подать ещё ролик", "submit:start", None, "success")], [("⬅️ В меню", "menu:home")]]
     await send_rich_chat(chat_id, body, rows)
 
@@ -692,7 +740,7 @@ PROHIBITED = [
 
 async def rules_page(chat_id: int) -> None:
     body = (
-        "<h2>ℹ️ Правила для авторов</h2>"
+        f"<h2>{emoji('info')} Правила для авторов</h2>"
         "<blockquote>Платим за просмотры роликов с нашим баннером. Правила одни для всех — "
         "чтобы выплаты были честными и понятными. Нажмите на раздел, чтобы открыть.</blockquote>"
     )
@@ -725,7 +773,7 @@ async def show_rules_section(chat_id: int, section: str) -> None:
         )
     else:
         body = (
-            "<h2>💸 Выплата</h2>"
+            f"<h2>{emoji('payout')} Выплата</h2>"
             "Проверка ролика — до 3 дней, обычно быстрее. Выплата производится вручную в рублях "
             "на СБП или банковскую карту после создания заявки.<br><br>"
             "Просмотры считаем ступенями: до 50 тыс. — шаг 10 тыс., до 100 тыс. — 25 тыс., "
@@ -833,7 +881,7 @@ def is_admin(user_id: int) -> bool:
 async def start_handler(message: Message, state: FSMContext) -> None:
     await state.clear()
     payload = (message.text or "").partition(" ")[2].strip()
-    referral_token = payload.removeprefix("src_u_") if payload.startswith("src_u_") else None
+    referral_token = referral_token_from_payload(payload)
     await ensure_author(message.from_user, referral_token)
     if await author_is_banned(message.from_user.id):
         await message.answer("Доступ к программе закрыт.")
@@ -870,12 +918,12 @@ async def main_page_proxy(chat_id: int) -> None:
     pending = await get_pending_count(chat_id)
     accepted = await get_accepted_count(chat_id)
     body = (
-        f"<h1>👋 Зарабатывайте на роликах с {esc(BRAND_NAME)}</h1>"
+        f"<h1>{emoji('video')} Зарабатывайте на роликах с {esc(BRAND_NAME)}</h1>"
         "<blockquote>Вставьте наш баннер в свой ролик в TikTok, Reels или Shorts — "
         "получайте вознаграждение за подтверждённые просмотры.</blockquote>"
-        f"<blockquote>👛 К выплате: <b>{rub(available)}</b><br>"
+        f"<blockquote>{emoji('wallet')} К выплате: <b>{rub(available)}</b><br>"
         f"⏳ На проверке: <b>{pending}</b><br>"
-        f"✅ Принято роликов: <b>{accepted}</b></blockquote>"
+        f"{emoji('success')} Принято роликов: <b>{accepted}</b></blockquote>"
     )
     rows = [
         [("✈️ Подать ролик", "submit:start", None, "success"), ("💰 Ставки", "menu:rates")],
@@ -1019,11 +1067,26 @@ async def account_add_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("account:delete:"))
 async def account_delete(callback: CallbackQuery) -> None:
-    account_id = int(callback.data.rsplit(":", 1)[1])
-    await db_execute(
-        "DELETE FROM accounts WHERE id = ? AND user_id = ?",
+    try:
+        account_id = int(callback.data.rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный аккаунт.", show_alert=True)
+        return
+    usage = await db_one(
+        "SELECT COUNT(*) AS n FROM submissions WHERE account_id = ? AND user_id = ?",
         (account_id, callback.from_user.id),
     )
+    if int(usage["n"] or 0) > 0:
+        await callback.answer("Аккаунт используется в истории роликов и не может быть удалён.", show_alert=True)
+        return
+    try:
+        await db_execute(
+            "DELETE FROM accounts WHERE id = ? AND user_id = ?",
+            (account_id, callback.from_user.id),
+        )
+    except aiosqlite.IntegrityError:
+        await callback.answer("Нельзя удалить аккаунт: он уже используется в истории роликов.", show_alert=True)
+        return
     await callback.answer("Аккаунт удалён.")
     if callback.message:
         try:
@@ -1188,7 +1251,7 @@ async def payout_details_start(callback: CallbackQuery, state: FSMContext) -> No
         return
     await render_callback(
         callback,
-        "<h2>💳 Реквизиты для выплаты</h2>Выберите способ получения вознаграждения. Реквизиты хранятся в зашифрованном виде и используются только для перевода выплаты.",
+        f"<h2>{emoji('payment_method')} Реквизиты для выплаты</h2>Выберите способ получения вознаграждения. Реквизиты хранятся в зашифрованном виде и используются только для перевода выплаты.",
         [[("СБП · по номеру телефона", "payout:method:sbp")], [("Банковская карта", "payout:method:card")], [("⬅️ Назад", "menu:payout")]],
     )
 
@@ -1196,6 +1259,9 @@ async def payout_details_start(callback: CallbackQuery, state: FSMContext) -> No
 @router.callback_query(F.data.startswith("payout:method:"))
 async def payout_method(callback: CallbackQuery, state: FSMContext) -> None:
     method = callback.data.rsplit(":", 1)[1]
+    if method not in {"sbp", "card"}:
+        await callback.answer("Неизвестный способ выплаты.", show_alert=True)
+        return
     await state.update_data(payout_method=method)
     await state.set_state(UserFlow.payee_name)
     await render_callback(
@@ -1401,7 +1467,7 @@ async def admin_panel(message: Message) -> None:
     pending_payouts = await db_one("SELECT COUNT(*) AS n FROM payout_requests WHERE status='pending'")
     authors = await db_one("SELECT COUNT(*) AS n FROM authors")
     body = (
-        "<h2>⚙️ Администрирование ByMeVPN Media</h2>"
+        f"<h2>{emoji('settings')} Администрирование ByMeVPN Media</h2>"
         f"Авторы: <b>{int(authors['n'] or 0)}</b><br>"
         f"Ролики на проверке: <b>{int(pending_subs['n'] or 0)}</b><br>"
         f"Заявки на выплату: <b>{int(pending_payouts['n'] or 0)}</b><br><br>"
@@ -1429,7 +1495,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
         items = await db_all(
             "SELECT id, platform, video_url, created_at FROM submissions WHERE status='pending' ORDER BY id LIMIT 20"
         )
-        body = "<h2>🧾 Ролики на проверке</h2>"
+        body = f"<h2>{emoji('video')} Ролики на проверке</h2>"
         rows = []
         if not items:
             body += "Очередь пуста."
@@ -1452,7 +1518,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
             await callback.answer("Заявка уже обработана или не найдена.", show_alert=True)
             return
         body = (
-            f"<h2>🧾 Проверка ролика №{submission_id}</h2>"
+            f"<h2>{emoji('video')} Проверка ролика №{submission_id}</h2>"
             f"<b>Автор:</b> {esc(row['username'] or row['first_name'] or 'Без имени')} "
             f"· <code>{int(row['user_id'])}</code><br>"
             f"<b>Аккаунт:</b> {esc(row['platform'])} · {esc(row['profile_name'])}<br>"
@@ -1499,7 +1565,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
         items = await db_all(
             "SELECT id, user_id, amount_rub, method, created_at FROM payout_requests WHERE status='pending' ORDER BY id LIMIT 20"
         )
-        body = "<h2>💸 Заявки на выплаты</h2>"
+        body = f"<h2>{emoji('payout')} Заявки на выплаты</h2>"
         rows = []
         if not items:
             body += "Нет ожидающих заявок."
@@ -1580,7 +1646,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
             [[("💸 Выплата", "menu:payout")]],
         )
         if callback.message:
-            await render_callback(callback, f"<b>✅ Заявка №{payout_id} отмечена выплаченной.</b>", [[("К заявкам", "admin:payouts")], [("Админ-панель", "admin:home")]])
+            await render_callback(callback, f"<b>✅ Заявка №{payout_id} отмечена выплаченной.</b>", [[("К заявкам", "admin:payouts")], [("Админ-панель", "admin:home")]], answer=False)
         return
     if action[1] == "payout" and len(action) == 4 and action[2] == "reject":
         payout_id = int(action[3])
@@ -1612,7 +1678,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
             [[("💸 Выплата", "menu:payout")]],
         )
         if callback.message:
-            await render_callback(callback, f"<b>Заявка №{payout_id} отклонена. Баланс восстановлен.</b>", [[("К заявкам", "admin:payouts")]])
+            await render_callback(callback, f"<b>Заявка №{payout_id} отклонена. Баланс восстановлен.</b>", [[("К заявкам", "admin:payouts")]], answer=False)
         return
     if action[1] == "rates":
         general = await get_rate("general")
@@ -1634,7 +1700,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
         paid = await db_one("SELECT COALESCE(SUM(amount_rub),0) AS n FROM payout_requests WHERE status='paid'")
         earned = await db_one("SELECT COALESCE(SUM(amount_rub),0) AS n FROM submissions WHERE status='approved'")
         body = (
-            "<h2>📊 Статистика</h2>"
+            f"<h2>{emoji('stats')} Статистика</h2>"
             f"Авторов: <b>{authors['n']}</b><br>Аккаунтов: <b>{accounts['n']}</b><br>"
             f"Подано роликов: <b>{total_subs['n']}</b><br>Принято: <b>{approved['n']}</b><br>"
             f"Отклонено: <b>{rejected['n']}</b><br>Начислено авторам: <b>{rub(earned['n'])}</b><br>"
@@ -1651,7 +1717,7 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
                 pass
         await send_rich_chat(
             callback.from_user.id,
-            "<h2>⚙️ Администрирование ByMeVPN Media</h2>",
+            f"<h2>{emoji('settings')} Администрирование ByMeVPN Media</h2>",
             [
                 [("🧾 Проверка роликов", "admin:submissions")],
                 [("💸 Заявки на выплаты", "admin:payouts")],
@@ -1796,15 +1862,51 @@ async def setbonus_command(message: Message) -> None:
     await message.answer(f"Персональная надбавка автора {parts[1]} установлена: {bonus} %.")
 
 
+@router.message(Command("fileid"))
+async def request_file_id(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        return
+    await state.set_state(AdminFlow.file_id)
+    await message.answer(
+        "Пришлите видео или документ. Я верну Telegram file_id для настроек баннеров и главного экрана."
+    )
+
+
+@router.message(AdminFlow.file_id)
+async def capture_file_id(message: Message, state: FSMContext) -> None:
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    if message.video:
+        file_id = message.video.file_id
+        media_type = "video"
+    elif message.document and (
+        (message.document.mime_type or "").startswith("video/")
+        or (message.document.file_name or "").lower().endswith(".mp4")
+    ):
+        file_id = message.document.file_id
+        media_type = message.document.mime_type or "video/mp4"
+    else:
+        await message.answer("Пришлите видео или MP4-документ. Для отмены используйте /cancel.")
+        return
+    await state.clear()
+    await message.answer(f"Тип: {media_type}\nfile_id:\n{file_id}")
+
+
 async def run() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("Set BOT_TOKEN in the environment")
     if not ADMIN_IDS:
         log.warning("ADMIN_IDS is empty: admin review and payout controls are unavailable")
+    if not ADMIN_IDS:
+        raise RuntimeError("ADMIN_IDS must contain at least one Telegram user ID")
+    get_cipher()  # Fail fast before starting when payout encryption is not configured.
     await init_db()
     global bot
     bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
+    storage = SQLiteStorage(DB_PATH)
+    await storage.setup()
+    dp = Dispatcher(storage=storage, events_isolation=SimpleEventIsolation())
     dp.include_router(router)
     me = await bot.get_me()
     log.info("Starting @%s", me.username)
@@ -1815,6 +1917,7 @@ async def run() -> None:
             drop_pending_updates=False,
         )
     finally:
+        await storage.close()
         await bot.session.close()
 
 

@@ -1,22 +1,16 @@
 import unittest
 from decimal import Decimal
 
-from main import parse_money, platform_from_url, round_views
+from main import parse_money, platform_from_url, referral_token_from_payload, round_views
 
 
 class MediaBotBusinessRulesTests(unittest.TestCase):
     def test_view_tiers_round_down(self):
         cases = {
-            10_000: 10_000,
-            33_000: 30_000,
-            50_000: 50_000,
-            50_001: 50_000,
-            99_999: 75_000,
-            100_000: 100_000,
-            999_999: 900_000,
-            1_000_000: 1_000_000,
-            1_499_999: 1_000_000,
-            1_500_000: 1_500_000,
+            10_000: 10_000, 33_000: 30_000, 50_000: 50_000,
+            50_001: 50_000, 99_999: 75_000, 100_000: 100_000,
+            999_999: 900_000, 1_000_000: 1_000_000,
+            1_499_999: 1_000_000, 1_500_000: 1_500_000,
         }
         for raw, expected in cases.items():
             with self.subTest(raw_views=raw):
@@ -28,6 +22,13 @@ class MediaBotBusinessRulesTests(unittest.TestCase):
         self.assertEqual(platform_from_url("https://youtube.com/shorts/abc"), "YouTube")
         self.assertEqual(platform_from_url("https://youtu.be/abc"), "YouTube")
         self.assertIsNone(platform_from_url("https://example.com/video"))
+
+    def test_primary_referral_deep_link_format(self):
+        self.assertEqual(referral_token_from_payload("ref_123456789"), "123456789")
+        self.assertEqual(referral_token_from_payload("123456789"), "123456789")
+        self.assertEqual(referral_token_from_payload("src_u_legacy-code"), "legacy-code")
+        self.assertIsNone(referral_token_from_payload("ref_not-a-number"))
+        self.assertIsNone(referral_token_from_payload("unrelated"))
 
     def test_money_parsing(self):
         self.assertEqual(parse_money("500"), Decimal("500.00"))
