@@ -16,6 +16,6 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Compile Python
-        run: python -m py_compile main.py storage.py bot_emojis.py
+        run: python -m py_compile main.py storage.py bot_emojis.py setup_env.py
       - name: Run business rule tests
         run: python -m unittest discover -s tests -v
