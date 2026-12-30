@@ -62,6 +62,12 @@ HERO_VIDEO_FILE_ID = os.getenv("HERO_VIDEO_FILE_ID", "").strip()
 
 router = Router()
 
+_UI_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def ui_lock(chat_id: int) -> asyncio.Lock:
+    return _UI_LOCKS.setdefault(chat_id, asyncio.Lock())
+
 
 class UserFlow(StatesGroup):
     account_url = State()
@@ -267,7 +273,7 @@ async def get_ui_message_id(chat_id: int) -> int | None:
     return int(row["message_id"]) if row else None
 
 
-async def remember_ui_message(chat_id: int, message_id: int) -> None:
+async def _store_ui_message(chat_id: int, message_id: int) -> None:
     async with connect_db() as db:
         await db.execute(
             """
@@ -280,6 +286,11 @@ async def remember_ui_message(chat_id: int, message_id: int) -> None:
             (chat_id, message_id),
         )
         await db.commit()
+
+
+async def remember_ui_message(chat_id: int, message_id: int) -> None:
+    async with ui_lock(chat_id):
+        await _store_ui_message(chat_id, message_id)
 
 
 async def ensure_author(user, referral_token: str | None = None) -> None:
@@ -468,7 +479,7 @@ async def send_rich_chat(
     media_file_id: str | None = None,
     media_type: str = "video",
 ) -> None:
-    """Create the chat's UI message once; render every later screen by editing it."""
+    """Create one UI message per chat and edit it for every subsequent screen."""
     content = body
     if media_file_id:
         if media_type == "document":
@@ -484,42 +495,42 @@ async def send_rich_chat(
         content += "<br>" + button_rows(rows)
 
     rich_message = InputRichMessage(html=content, media=media)
-    message_id = await get_ui_message_id(chat_id)
+    async with ui_lock(chat_id):
+        message_id = await get_ui_message_id(chat_id)
 
-    async def apply(rich_content: InputRichMessage) -> None:
-        if message_id is not None:
-            await bot.edit_message_text(
+        async def apply(rich_content: InputRichMessage) -> None:
+            if message_id is not None:
+                await bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    rich_message=rich_content,
+                )
+                return
+
+            sent = await bot.send_rich_message(
                 chat_id=chat_id,
-                message_id=message_id,
                 rich_message=rich_content,
             )
-            return
+            await _store_ui_message(chat_id, sent.message_id)
 
-        sent = await bot.send_rich_message(
-            chat_id=chat_id,
-            rich_message=rich_content,
-        )
-        await remember_ui_message(chat_id, sent.message_id)
-
-    try:
-        await apply(rich_message)
-    except TelegramBadRequest as exc:
-        if "message is not modified" in str(exc).casefold():
-            return
-        if "<tg-emoji " not in content:
-            log.exception("Could not render the persistent UI message for chat %s", chat_id)
-            raise
-
-        log.warning("Custom emoji rejected by Telegram; retrying UI edit with Unicode fallback: %s", exc)
-        fallback = InputRichMessage(html=strip_custom_emoji(content), media=media)
         try:
-            await apply(fallback)
-        except TelegramBadRequest as fallback_exc:
-            if "message is not modified" in str(fallback_exc).casefold():
+            await apply(rich_message)
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).casefold():
                 return
-            log.exception("Could not render the persistent UI message for chat %s", chat_id)
-            raise
+            if "<tg-emoji " not in content:
+                log.exception("Could not render the persistent UI message for chat %s", chat_id)
+                raise
 
+            log.warning("Custom emoji rejected by Telegram; retrying UI edit with Unicode fallback: %s", exc)
+            fallback = InputRichMessage(html=strip_custom_emoji(content), media=media)
+            try:
+                await apply(fallback)
+            except TelegramBadRequest as fallback_exc:
+                if "message is not modified" in str(fallback_exc).casefold():
+                    return
+                log.exception("Could not render the persistent UI message for chat %s", chat_id)
+                raise
 
 
 async def send_page(message: Message, body: str, rows: list[list[tuple]] | None = None) -> None:
