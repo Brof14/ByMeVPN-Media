@@ -37,5 +37,26 @@ class MediaBotBusinessRulesTests(unittest.TestCase):
         self.assertEqual(parse_money("-10"), Decimal("-10.00"))
 
 
+class SQLiteConnectionLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_query_connection_can_be_opened_and_closed_repeatedly(self):
+        import tempfile
+        from pathlib import Path
+
+        import main
+
+        original_path = main.DB_PATH
+        with tempfile.TemporaryDirectory() as directory:
+            main.DB_PATH = str(Path(directory) / "test.sqlite3")
+            try:
+                for expected in range(3):
+                    async with main.connect_db() as db:
+                        cursor = await db.execute("SELECT ?", (expected,))
+                        row = await cursor.fetchone()
+                        await cursor.close()
+                        self.assertEqual(row[0], expected)
+            finally:
+                main.DB_PATH = original_path
+
+
 if __name__ == "__main__":
     unittest.main()
