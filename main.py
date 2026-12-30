@@ -215,6 +215,12 @@ async def init_db() -> None:
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS ui_messages (
+                chat_id INTEGER PRIMARY KEY,
+                message_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
             CREATE INDEX IF NOT EXISTS idx_submissions_user ON submissions(user_id, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_payout_status ON payout_requests(status, created_at);
@@ -249,6 +255,30 @@ async def db_all(sql: str, params: tuple = ()) -> list[aiosqlite.Row]:
 async def db_execute(sql: str, params: tuple = ()) -> None:
     async with connect_db() as db:
         await db.execute(sql, params)
+        await db.commit()
+
+
+
+async def get_ui_message_id(chat_id: int) -> int | None:
+    row = await db_one(
+        "SELECT message_id FROM ui_messages WHERE chat_id = ?",
+        (chat_id,),
+    )
+    return int(row["message_id"]) if row else None
+
+
+async def remember_ui_message(chat_id: int, message_id: int) -> None:
+    async with connect_db() as db:
+        await db.execute(
+            """
+            INSERT INTO ui_messages(chat_id, message_id, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                message_id=excluded.message_id,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            (chat_id, message_id),
+        )
         await db.commit()
 
 
@@ -438,6 +468,7 @@ async def send_rich_chat(
     media_file_id: str | None = None,
     media_type: str = "video",
 ) -> None:
+    """Create the chat's UI message once; render every later screen by editing it."""
     content = body
     if media_file_id:
         if media_type == "document":
@@ -451,21 +482,44 @@ async def send_rich_chat(
         media = None
     if rows:
         content += "<br>" + button_rows(rows)
+
+    rich_message = InputRichMessage(html=content, media=media)
+    message_id = await get_ui_message_id(chat_id)
+
+    async def apply(rich_content: InputRichMessage) -> None:
+        if message_id is not None:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                rich_message=rich_content,
+            )
+            return
+
+        sent = await bot.send_rich_message(
+            chat_id=chat_id,
+            rich_message=rich_content,
+        )
+        await remember_ui_message(chat_id, sent.message_id)
+
     try:
-        await bot.send_rich_message(
-            chat_id=chat_id,
-            rich_message=InputRichMessage(html=content, media=media),
-        )
+        await apply(rich_message)
     except TelegramBadRequest as exc:
-        # Premium custom-emoji sending depends on the bot owner's entitlement.
-        # Retry once with the catalog's Unicode fallbacks when Telegram rejects it.
+        if "message is not modified" in str(exc).casefold():
+            return
         if "<tg-emoji " not in content:
+            log.exception("Could not render the persistent UI message for chat %s", chat_id)
             raise
-        log.warning("Custom emoji rejected by Telegram; retrying with Unicode fallback: %s", exc)
-        await bot.send_rich_message(
-            chat_id=chat_id,
-            rich_message=InputRichMessage(html=strip_custom_emoji(content), media=media),
-        )
+
+        log.warning("Custom emoji rejected by Telegram; retrying UI edit with Unicode fallback: %s", exc)
+        fallback = InputRichMessage(html=strip_custom_emoji(content), media=media)
+        try:
+            await apply(fallback)
+        except TelegramBadRequest as fallback_exc:
+            if "message is not modified" in str(fallback_exc).casefold():
+                return
+            log.exception("Could not render the persistent UI message for chat %s", chat_id)
+            raise
+
 
 
 async def send_page(message: Message, body: str, rows: list[list[tuple]] | None = None) -> None:
@@ -483,12 +537,10 @@ async def render_callback(
 ) -> None:
     if answer:
         await callback.answer()
+    chat_id = callback.message.chat.id if callback.message else callback.from_user.id
     if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
-    await send_rich_chat(callback.from_user.id, body, rows, media_file_id, media_type)
+        await remember_ui_message(chat_id, callback.message.message_id)
+    await send_rich_chat(chat_id, body, rows, media_file_id, media_type)
 
 
 async def main_page(message: Message) -> None:
@@ -891,7 +943,7 @@ async def start_handler(message: Message, state: FSMContext) -> None:
     referral_token = referral_token_from_payload(payload)
     await ensure_author(message.from_user, referral_token)
     if await author_is_banned(message.from_user.id):
-        await message.answer("Доступ к программе закрыт.")
+        await send_page(message, "Доступ к программе закрыт.")
         return
     await main_page(message)
 
@@ -910,13 +962,10 @@ async def cancel_handler(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "menu:home")
 async def menu_home(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await main_page_proxy(callback.from_user.id)
 
 
@@ -943,90 +992,71 @@ async def main_page_proxy(chat_id: int) -> None:
 
 @router.callback_query(F.data == "menu:accounts")
 async def menu_accounts(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await accounts_page(callback.from_user.id)
 
 
 @router.callback_query(F.data == "menu:payout")
 async def menu_payout(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await payout_page(callback.from_user.id)
 
 
 @router.callback_query(F.data == "menu:rates")
 async def menu_rates(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await rates_page(callback.from_user.id)
 
 
 @router.callback_query(F.data == "menu:banners")
 async def menu_banners(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await banners_page(callback.from_user.id)
 
 
 @router.callback_query(F.data == "menu:videos")
 async def menu_videos(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await videos_page(callback.from_user.id)
 
 
 @router.callback_query(F.data == "menu:rules")
 async def menu_rules(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     await state.clear()
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await rules_page(callback.from_user.id)
 
 
 @router.callback_query(F.data.startswith("rules:"))
 async def rules_section(callback: CallbackQuery) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     section = callback.data.split(":", 1)[1]
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await show_rules_section(callback.from_user.id, section)
 
 
 @router.callback_query(F.data == "account:add")
 async def account_add_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     count = await db_one("SELECT COUNT(*) AS n FROM accounts WHERE user_id = ?", (callback.from_user.id,))
     if int(count["n"] or 0) >= 3:
         await callback.answer("Можно добавить не более трёх аккаунтов.", show_alert=True)
@@ -1074,6 +1104,8 @@ async def account_add_save(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("account:delete:"))
 async def account_delete(callback: CallbackQuery) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     try:
         account_id = int(callback.data.rsplit(":", 1)[1])
     except (IndexError, ValueError):
@@ -1095,16 +1127,13 @@ async def account_delete(callback: CallbackQuery) -> None:
         await callback.answer("Нельзя удалить аккаунт: он уже используется в истории роликов.", show_alert=True)
         return
     await callback.answer("Аккаунт удалён.")
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     await accounts_page(callback.from_user.id)
 
 
 @router.callback_query(F.data == "submit:start")
 async def submit_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     accounts = await db_all(
         "SELECT id, platform, profile_name FROM accounts WHERE user_id = ? ORDER BY id",
         (callback.from_user.id,),
@@ -1127,6 +1156,8 @@ async def submit_start(callback: CallbackQuery, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("submit:account:"))
 async def submit_choose_account(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     account_id = int(callback.data.rsplit(":", 1)[1])
     account = await db_one(
         "SELECT id, platform FROM accounts WHERE id = ? AND user_id = ?",
@@ -1185,7 +1216,7 @@ async def submit_proof(message: Message, state: FSMContext) -> None:
         file_id = message.document.file_id
         proof_type = "document"
     if not file_id:
-        await message.answer("Нужна запись экрана одним видео или видеофайл MP4. Отправьте видео.")
+        await send_page(message, "Нужна запись экрана одним видео или видеофайл MP4. Отправьте видео.")
         return
     data = await state.get_data()
     try:
@@ -1221,6 +1252,8 @@ async def submit_proof(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("banner:"))
 async def send_banner(callback: CallbackQuery) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     kind = callback.data.split(":", 1)[1]
     file_id = BANNER_PRICE_TRIAL_FILE_ID if kind == "price" else BANNER_WHITELISTS_FILE_ID
     title = "Цена и пробный · 10 с" if kind == "price" else "Белые списки · 5 с"
@@ -1232,11 +1265,6 @@ async def send_banner(callback: CallbackQuery) -> None:
         )
         return
     await callback.answer()
-    if callback.message:
-        try:
-            await callback.message.delete()
-        except Exception:
-            pass
     caption = (
         f"<b>📱 Баннер «{esc(title)}»</b><br>"
         "Сохраните видео и вставьте в ролик: «Наложение» → «Хромакей», цвет — синий."
@@ -1251,6 +1279,8 @@ async def send_banner(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data == "payout:details")
 async def payout_details_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     try:
         get_cipher()
     except RuntimeError:
@@ -1265,6 +1295,8 @@ async def payout_details_start(callback: CallbackQuery, state: FSMContext) -> No
 
 @router.callback_query(F.data.startswith("payout:method:"))
 async def payout_method(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     method = callback.data.rsplit(":", 1)[1]
     if method not in {"sbp", "card"}:
         await callback.answer("Неизвестный способ выплаты.", show_alert=True)
@@ -1282,7 +1314,7 @@ async def payout_method(callback: CallbackQuery, state: FSMContext) -> None:
 async def payout_name(message: Message, state: FSMContext) -> None:
     name = (message.text or "").strip()
     if len(name) < 3 or len(name) > 100:
-        await message.answer("Введите ФИО длиной от 3 до 100 символов.")
+        await send_page(message, "Введите ФИО длиной от 3 до 100 символов.")
         return
     await state.update_data(payee_name=name)
     data = await state.get_data()
@@ -1298,18 +1330,18 @@ async def payout_name(message: Message, state: FSMContext) -> None:
 async def payout_phone(message: Message, state: FSMContext) -> None:
     phone = re.sub(r"\D", "", message.text or "")
     if len(phone) not in {10, 11}:
-        await message.answer("Проверьте номер: для СБП нужен номер телефона из 10 или 11 цифр.")
+        await send_page(message, "Проверьте номер: для СБП нужен номер телефона из 10 или 11 цифр.")
         return
     await state.update_data(phone=phone)
     await state.set_state(UserFlow.sbp_bank)
-    await message.answer("Укажите банк получателя, например: Сбербанк, Т-Банк, ВТБ.")
+    await send_page(message, "Укажите банк получателя, например: Сбербанк, Т-Банк, ВТБ.")
 
 
 @router.message(UserFlow.sbp_bank)
 async def payout_sbp_bank(message: Message, state: FSMContext) -> None:
     bank = (message.text or "").strip()
     if len(bank) < 2 or len(bank) > 80:
-        await message.answer("Введите название банка.")
+        await send_page(message, "Введите название банка.")
         return
     data = await state.get_data()
     payload = {
@@ -1334,7 +1366,7 @@ async def payout_sbp_bank(message: Message, state: FSMContext) -> None:
 async def payout_card(message: Message, state: FSMContext) -> None:
     card = re.sub(r"\D", "", message.text or "")
     if not 16 <= len(card) <= 19:
-        await message.answer("Номер карты должен содержать от 16 до 19 цифр.")
+        await send_page(message, "Номер карты должен содержать от 16 до 19 цифр.")
         return
     data = await state.get_data()
     payload = {"holder": data["payee_name"], "card": card}
@@ -1353,6 +1385,8 @@ async def payout_card(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "payout:request")
 async def payout_request_start(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     details = await db_one(
         "SELECT method FROM payout_details WHERE user_id = ?", (callback.from_user.id,)
     )
@@ -1394,10 +1428,10 @@ def parse_money(value: str) -> Decimal | None:
 async def payout_amount(message: Message, state: FSMContext) -> None:
     amount = parse_money(message.text or "")
     if amount is None or amount <= 0:
-        await message.answer("Введите положительную сумму в рублях, например 500 или 1250,50.")
+        await send_page(message, "Введите положительную сумму в рублях, например 500 или 1250,50.")
         return
     if amount < MIN_PAYOUT_RUB:
-        await message.answer(f"Минимальная сумма выплаты — {rub(MIN_PAYOUT_RUB)}.")
+        await send_page(message, f"Минимальная сумма выплаты — {rub(MIN_PAYOUT_RUB)}.")
         return
     user_id = message.from_user.id
     try:
@@ -1418,7 +1452,7 @@ async def payout_amount(message: Message, state: FSMContext) -> None:
             available = Decimal(str(balance_row[0] or 0))
             if amount > available:
                 await db.rollback()
-                await message.answer(f"Недостаточно средств. Доступно: {rub(available)}. Введите другую сумму.")
+                await send_page(message, f"Недостаточно средств. Доступно: {rub(available)}. Введите другую сумму.")
                 return
             cursor = await db.execute(
                 """INSERT INTO payout_requests
@@ -1436,7 +1470,7 @@ async def payout_amount(message: Message, state: FSMContext) -> None:
             await db.commit()
     except Exception:
         log.exception("Failed to create payout request for user %s", user_id)
-        await message.answer("Не удалось создать заявку. Средства не списаны. Попробуйте ещё раз.")
+        await send_page(message, "Не удалось создать заявку. Средства не списаны. Попробуйте ещё раз.")
         return
     await state.clear()
     await send_page(
@@ -1449,6 +1483,8 @@ async def payout_amount(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "payout:history")
 async def payout_history(callback: CallbackQuery) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     items = await db_all(
         "SELECT id, amount_rub, status, created_at, processed_at, admin_note FROM payout_requests WHERE user_id = ? ORDER BY id DESC LIMIT 15",
         (callback.from_user.id,),
@@ -1494,6 +1530,8 @@ async def admin_panel(message: Message) -> None:
 
 @router.callback_query(F.data.startswith("admin:"))
 async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.message:
+        await remember_ui_message(callback.message.chat.id, callback.message.message_id)
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
@@ -1717,11 +1755,6 @@ async def admin_callbacks(callback: CallbackQuery, state: FSMContext) -> None:
         return
     if action[1] == "home":
         await callback.answer()
-        if callback.message:
-            try:
-                await callback.message.delete()
-            except Exception:
-                pass
         await send_rich_chat(
             callback.from_user.id,
             f"<h2>{emoji('settings')} Администрирование ByMeVPN Media</h2>",
@@ -1743,7 +1776,7 @@ async def admin_enter_views(message: Message, state: FSMContext) -> None:
         return
     raw = (message.text or "").replace(" ", "")
     if not raw.isdigit() or int(raw) < 10_000:
-        await message.answer("Введите целое число просмотров не меньше 10 000.")
+        await send_page(message, "Введите целое число просмотров не меньше 10 000.")
         return
     views = int(raw)
     data = await state.get_data()
@@ -1751,7 +1784,7 @@ async def admin_enter_views(message: Message, state: FSMContext) -> None:
     rate_type = data["rate_type"]
     rate = await get_rate(rate_type)
     if rate <= 0:
-        await message.answer(
+        await send_page(message, 
             f"Ставка для этой категории не настроена. Выполните /setrate {rate_type} 10, затем повторите проверку."
         )
         return
@@ -1759,7 +1792,7 @@ async def admin_enter_views(message: Message, state: FSMContext) -> None:
     author = await db_one("SELECT user_id FROM submissions WHERE id=? AND status='pending'", (submission_id,))
     if not author:
         await state.clear()
-        await message.answer("Заявка уже обработана или не найдена.")
+        await send_page(message, "Заявка уже обработана или не найдена.")
         return
     author_id = int(author["user_id"])
     bonus_row = await db_one("SELECT rate_bonus_percent FROM authors WHERE user_id=?", (author_id,))
@@ -1771,7 +1804,7 @@ async def admin_enter_views(message: Message, state: FSMContext) -> None:
         if not current or current[0] != "pending":
             await db.rollback()
             await state.clear()
-            await message.answer("Заявка уже обработана.")
+            await send_page(message, "Заявка уже обработана.")
             return
         await db.execute(
             """UPDATE submissions SET status='approved', views=?, credited_views=?,
@@ -1785,7 +1818,7 @@ async def admin_enter_views(message: Message, state: FSMContext) -> None:
         )
         await db.commit()
     await state.clear()
-    await message.answer(
+    await send_page(message, 
         f"✅ Ролик №{submission_id} принят. Просмотры: {views:,}; учтено: {credited:,}; начислено: {rub(amount)}.".replace(",", " ")
     )
     await send_rich_chat(
@@ -1802,7 +1835,7 @@ async def admin_reject_reason(message: Message, state: FSMContext) -> None:
         return
     reason = (message.text or "").strip()
     if len(reason) < 3 or len(reason) > 500:
-        await message.answer("Укажите причину от 3 до 500 символов.")
+        await send_page(message, "Укажите причину от 3 до 500 символов.")
         return
     data = await state.get_data()
     submission_id = int(data["submission_id"])
@@ -1814,7 +1847,7 @@ async def admin_reject_reason(message: Message, state: FSMContext) -> None:
         if not row or row[1] != "pending":
             await db.rollback()
             await state.clear()
-            await message.answer("Заявка уже обработана.")
+            await send_page(message, "Заявка уже обработана.")
             return
         await db.execute(
             "UPDATE submissions SET status='rejected', reject_reason=?, reviewed_at=? WHERE id=?",
@@ -1822,7 +1855,7 @@ async def admin_reject_reason(message: Message, state: FSMContext) -> None:
         )
         await db.commit()
     await state.clear()
-    await message.answer(f"Заявка №{submission_id} отклонена.")
+    await send_page(message, f"Заявка №{submission_id} отклонена.")
     await send_rich_chat(
         int(row[0]),
         f"<h2>❌ Ролик отклонён</h2>Заявка №{submission_id}<br><b>Причина:</b> {esc(reason)}<br><br>Отклонённый ролик повторно не рассматривается.",
@@ -1836,14 +1869,14 @@ async def setrate_command(message: Message) -> None:
         return
     parts = (message.text or "").split()
     if len(parts) != 3 or parts[1] not in {"general", "vpn"}:
-        await message.answer("Формат: /setrate general 10 или /setrate vpn 20. Сумма — ₽ за 1 000 просмотров.")
+        await send_page(message, "Формат: /setrate general 10 или /setrate vpn 20. Сумма — ₽ за 1 000 просмотров.")
         return
     amount = parse_money(parts[2])
     if amount is None or amount < 0 or amount > Decimal("100000"):
-        await message.answer("Укажите ставку от 0 до 100 000 ₽ за 1 000 просмотров.")
+        await send_page(message, "Укажите ставку от 0 до 100 000 ₽ за 1 000 просмотров.")
         return
     await set_rate(parts[1], amount)
-    await message.answer(f"Ставка {parts[1]} установлена: {rub(amount)} за 1 000 просмотров.")
+    await send_page(message, f"Ставка {parts[1]} установлена: {rub(amount)} за 1 000 просмотров.")
 
 
 @router.message(Command("setbonus"))
@@ -1852,21 +1885,21 @@ async def setbonus_command(message: Message) -> None:
         return
     parts = (message.text or "").split()
     if len(parts) != 3 or not parts[1].isdigit():
-        await message.answer("Формат: /setbonus USER_ID PERCENT. Например: /setbonus 123456789 10")
+        await send_page(message, "Формат: /setbonus USER_ID PERCENT. Например: /setbonus 123456789 10")
         return
     try:
         bonus = Decimal(parts[2].replace(",", "."))
     except InvalidOperation:
-        await message.answer("Процент должен быть числом.")
+        await send_page(message, "Процент должен быть числом.")
         return
     if bonus < 0 or bonus > 200:
-        await message.answer("Допустимый диапазон — от 0 до 200 %. ")
+        await send_page(message, "Допустимый диапазон — от 0 до 200 %. ")
         return
     await db_execute(
         "UPDATE authors SET rate_bonus_percent=? WHERE user_id=?",
         (float(bonus), int(parts[1])),
     )
-    await message.answer(f"Персональная надбавка автора {parts[1]} установлена: {bonus} %.")
+    await send_page(message, f"Персональная надбавка автора {parts[1]} установлена: {bonus} %.")
 
 
 @router.message(Command("fileid"))
@@ -1874,7 +1907,7 @@ async def request_file_id(message: Message, state: FSMContext) -> None:
     if not is_admin(message.from_user.id):
         return
     await state.set_state(AdminFlow.file_id)
-    await message.answer(
+    await send_page(message, 
         "Пришлите видео или документ. Я верну Telegram file_id для настроек баннеров и главного экрана."
     )
 
@@ -1894,10 +1927,10 @@ async def capture_file_id(message: Message, state: FSMContext) -> None:
         file_id = message.document.file_id
         media_type = message.document.mime_type or "video/mp4"
     else:
-        await message.answer("Пришлите видео или MP4-документ. Для отмены используйте /cancel.")
+        await send_page(message, "Пришлите видео или MP4-документ. Для отмены используйте /cancel.")
         return
     await state.clear()
-    await message.answer(f"Тип: {media_type}\nfile_id:\n{file_id}")
+    await send_page(message, f"Тип: {media_type}\nfile_id:\n{file_id}")
 
 
 async def run() -> None:
