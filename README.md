@@ -32,58 +32,109 @@ Telegram-бот рекламной программы ByMeVPN для автор�
 
 База: `./data/media_bot.sqlite3`. Каталог `./data` подключён как постоянный volume. Не удаляйте его при обновлении. В SQLite хранятся состояния FSM, анкеты, заявки, ролики, начисления и зашифрованные реквизиты.
 
-## Первый запуск на VPS
+## Развёртывание на Ubuntu VPS
 
-Требуются Docker Engine и Docker Compose plugin.
+Требуются Git, Python 3 и Docker Engine с Docker Compose plugin. Для минимальной Ubuntu установка `nano` не требуется: конфигурация создаётся интерактивным Python-скриптом.
 
-1. Клонируйте репозиторий:
+### 1. Установить Docker (если ещё не установлен)
 
-   ```bash
-   sudo git clone https://github.com/Brof14/ByMeVPN-Media.git /opt/ByMeVPN-Media
-   cd /opt/ByMeVPN-Media
-   ```
-
-2. Создайте конфигурацию:
-
-   ```bash
-   sudo cp .env.example .env
-   sudo nano .env
-   sudo chmod 600 .env
-   ```
-
-3. Заполните `BOT_TOKEN`, `ADMIN_IDS` и `PAYOUT_ENCRYPTION_KEY`.
-
-   Сгенерировать ключ Fernet:
-
-   ```bash
-   python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
-   ```
-
-   Сохраните ключ отдельно. Не меняйте его после сохранения реквизитов — без исходного ключа расшифровать их невозможно.
-
-4. После запуска задайте реальные ставки командами `/setrate general <сумма>` и `/setrate vpn <сумма>`. Сумма указывается в рублях за 1 000 подтверждённых просмотров. Нулевая ставка блокирует принятие ролика с начислением.
-
-## Одна команда для обновления и запуска
-
-После заполнения `.env` эта команда подходит и для первого запуска, и для всех следующих обновлений:
+Используйте официальный способ установки Docker Engine для вашей версии Ubuntu: [Docker Engine — Ubuntu](https://docs.docker.com/engine/install/ubuntu/). Убедитесь, что доступны обе команды:
 
 ```bash
-sudo bash -lc 'set -euo pipefail; cd /opt; if [ -d ByMeVPN-Media/.git ]; then git -C ByMeVPN-Media pull --ff-only; else git clone https://github.com/Brof14/ByMeVPN-Media.git ByMeVPN-Media; fi; cd /opt/ByMeVPN-Media; grep -Eq "^BOT_TOKEN=.+$" .env; grep -Eq "^ADMIN_IDS=[0-9]+(,[0-9]+)*$" .env; grep -Eq "^PAYOUT_ENCRYPTION_KEY=.+$" .env; docker compose up -d --build; docker compose ps'
+docker --version
+docker compose version
 ```
 
-Контейнер пересобирается и запускается в фоне. База в `./data` сохраняется при пересборке.
+Также проверьте наличие Git и Python:
+
+```bash
+git --version
+python3 --version
+```
+
+### 2. Получить проект
+
+Для новой установки:
+
+```bash
+sudo git clone https://github.com/Brof14/ByMeVPN-Media.git /opt/ByMeVPN-Media
+cd /opt/ByMeVPN-Media
+```
+
+Если каталог уже существует, повторно клонировать репозиторий не нужно:
+
+```bash
+cd /opt/ByMeVPN-Media
+```
+
+### 3. Настроить окружение
+
+Запустите:
+
+```bash
+python3 setup_env.py
+```
+
+Скрипт без сторонних Python-пакетов:
+
+- запрашивает токен Media-бота в скрытом режиме;
+- запрашивает Telegram ID администраторов через запятую;
+- проверяет формат ID и Fernet-ключа;
+- генерирует ключ шифрования, если он ещё не задан;
+- сохраняет существующий корректный ключ при повторном запуске;
+- устанавливает права доступа к `.env` — `600`;
+- не выводит токен и ключ в терминал.
+
+При первом запуске укажите токен отдельного Media-бота, созданного через @BotFather, и числовой Telegram ID администратора. Не используйте токен основного ByMeVPN-бота.
+
+**Ключ `PAYOUT_ENCRYPTION_KEY` нельзя терять или менять после сохранения реквизитов пользователей.** Без исходного ключа расшифровать их невозможно. Храните резервную копию `.env` отдельно и в защищённом месте. Не отправляйте файл, токен или ключ в чаты и не добавляйте их в Git.
+
+Если скрипт сообщает, что существующий ключ некорректен, не заменяйте его вслепую: сначала проверьте резервную копию и текущее состояние базы.
+
+### 4. Первый запуск
+
+После настройки `.env` выполните:
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs --tail=100 media-bot
+```
+
+Убедитесь, что контейнер `bymevpn-media-bot` работает и в логах нет ошибок конфигурации или Telegram API.
+
+После первого запуска задайте реальные ставки командами:
+
+```text
+/setrate general <сумма>
+/setrate vpn <сумма>
+```
+
+Сумма указывается в рублях за 1 000 подтверждённых просмотров. Нулевая ставка блокирует принятие ролика с начислением. Значения ставок определяются владельцем программы.
+
+### 5. Обновление
+
+Из каталога проекта выполните одну команду:
+
+```bash
+cd /opt/ByMeVPN-Media && git pull --ff-only && test -s .env && grep -Eq '^BOT_TOKEN=.+$' .env && grep -Eq '^ADMIN_IDS=[0-9]+(,[0-9]+)*$' .env && grep -Eq '^PAYOUT_ENCRYPTION_KEY=.+$' .env && docker compose up -d --build --remove-orphans && docker compose ps
+```
+
+Команда получает изменения из `main`, проверяет обязательные переменные и пересобирает контейнер. Файл `.env` и каталог `data/` не перезаписываются. Перед обновлением убедитесь, что резервные копии базы и конфигурации актуальны.
+
+Не выполняйте `docker compose down -v`: удаление volumes может привести к потере данных. В текущей конфигурации база хранится в `./data`, подключённом как bind mount.
 
 ## Переменные окружения
 
 | Переменная | Назначение |
 | --- | --- |
-| `BOT_TOKEN` | Токен Media-бота от @BotFather |
+| `BOT_TOKEN` | Токен отдельного Media-бота от @BotFather |
 | `BOT_USERNAME` | Username Media-бота без `@` |
 | `PRODUCT_BOT_USERNAME` | Username основного бота, по умолчанию `ByMeVPNbot` |
 | `BRAND_NAME` | Название продукта |
 | `CAMPAIGN_HASHTAG` | Хэштег рекламной кампании |
 | `ADMIN_IDS` | Telegram ID администраторов через запятую |
-| `PAYOUT_ENCRYPTION_KEY` | Постоянный Fernet-ключ |
+| `PAYOUT_ENCRYPTION_KEY` | Постоянный Fernet-ключ; создаётся скриптом настройки |
 | `MIN_PAYOUT_RUB` | Минимальная сумма выплаты; `0` — без порога |
 | `SUPPORT_USERNAME` | Username поддержки |
 | `BANNER_PRICE_TRIAL_FILE_ID` | Видео баннера «Цена и пробный» |
@@ -92,13 +143,13 @@ sudo bash -lc 'set -euo pipefail; cd /opt; if [ -d ByMeVPN-Media/.git ]; then gi
 | `DB_PATH` | SQLite-путь, по умолчанию `data/media_bot.sqlite3` |
 | `LOG_LEVEL` | Уровень логирования |
 
-Получить Telegram `file_id`: отправьте боту `/fileid` от имени администратора, затем пришлите видео или MP4-документ. Скопируйте ID в нужную переменную `.env` и повторно выполните команду развёртывания.
+Получить Telegram `file_id`: отправьте боту `/fileid` от имени администратора, затем пришлите видео или MP4-документ. Скопируйте ID в нужную переменную `.env` и повторно выполните команду обновления.
 
 ## Premium Emoji
 
-Используется один минималистичный набор `TgAndroidIcons` из [Zulut30/premium-telegram-emoji](https://github.com/Zulut30/premium-telegram-emoji). Роли и проверенные ID находятся в `emoji-style.json`, рендеринг централизован в `bot_emojis.py`. Custom emoji передаются через Telegram HTML `<tg-emoji>` с Unicode fallback.
+Используется один минималистичный набор `TgAndroidIcons` из [Zulut30/premium-telegram-emoji](https://github.com/Zulut30/premium-telegram-emoji). Роли и ID находятся в `emoji-style.json`, рендеринг централизован в `bot_emojis.py`. Custom emoji передаются через Telegram HTML `<tg-emoji>` с Unicode fallback.
 
-Telegram разрешает ботам отправлять custom emoji в личные чаты, группы и супергруппы, если владелец бота имеет Telegram Premium или у бота есть дополнительный username, приобретённый через Fragment. При отказе Bot API бот повторяет отправку с Unicode-символами. [Telegram Bot API](https://core.telegram.org/bots/api#html-style).
+Telegram ограничивает отправку custom emoji ботами: доступность зависит от требований Bot API к владельцу бота или дополнительному username. При отказе Bot API бот повторяет отправку с Unicode-символами. Подробности: [Telegram Bot API — HTML style](https://core.telegram.org/bots/api#html-style).
 
 ## Команды
 
@@ -130,16 +181,17 @@ Telegram разрешает ботам отправлять custom emoji в ли
 - Полные реквизиты отправляются только пользователям из `ADMIN_IDS`.
 - Не добавляйте `.env`, SQLite-файлы и ключ шифрования в Git.
 - Ограничьте доступ к файлу `.env`, базе и резервным копиям.
-- Сохраняйте `data/` и `.env` перед переносом сервера.
+- Резервируйте вместе `.env` и `data/`: база содержит зашифрованные реквизиты, а `.env` — ключ для их расшифровки.
+- После переноса сервера восстановите `.env` и `data/` до запуска контейнера.
 - Логи: `cd /opt/ByMeVPN-Media && docker compose logs -f --tail=100 media-bot`.
+- Перезапуск: `cd /opt/ByMeVPN-Media && docker compose restart media-bot`.
 - Остановка: `cd /opt/ByMeVPN-Media && docker compose down`. Не используйте `docker compose down -v`, если нужно сохранить данные.
 
 ## Проверки
 
 ```bash
-python -m pip install -r requirements.txt
-python -m py_compile main.py storage.py bot_emojis.py
-python -m unittest discover -s tests -v
+python3 -m py_compile main.py storage.py bot_emojis.py setup_env.py
+python3 -m unittest discover -s tests -v
 ```
 
 GitHub Actions запускает компиляцию и тесты при push в `main` и при открытии pull request.
