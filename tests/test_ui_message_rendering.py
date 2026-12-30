@@ -42,6 +42,18 @@ class PersistentUiMessageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edit_args["chat_id"], 12345)
         self.assertEqual(edit_args["message_id"], 321)
 
+    async def test_concurrent_first_renders_still_create_only_one_message(self):
+        import asyncio
+
+        await asyncio.gather(
+            main.send_rich_chat(54321, "<h2>Первый экран</h2>"),
+            main.send_rich_chat(54321, "<h2>Второй экран</h2>"),
+            main.send_rich_chat(54321, "<h2>Третий экран</h2>"),
+        )
+
+        self.send_rich_message.assert_awaited_once()
+        self.assertEqual(self.edit_message_text.await_count, 2)
+
     async def test_callback_message_is_adopted_and_edited_without_sending(self):
         await main.remember_ui_message(12345, 654)
 
