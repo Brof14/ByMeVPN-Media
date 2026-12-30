@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import html
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
 import json
 import logging
 import os
@@ -116,11 +118,16 @@ def decrypt_payload(value: str) -> dict:
         raise RuntimeError("Could not decrypt payout details") from exc
 
 
-async def connect_db() -> aiosqlite.Connection:
+@asynccontextmanager
+async def connect_db() -> AsyncIterator[aiosqlite.Connection]:
+    """Yield one initialized SQLite connection and always close it."""
     db = await aiosqlite.connect(DB_PATH)
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA foreign_keys = ON")
-    return db
+    try:
+        db.row_factory = aiosqlite.Row
+        await db.execute("PRAGMA foreign_keys = ON")
+        yield db
+    finally:
+        await db.close()
 
 
 async def init_db() -> None:
@@ -224,7 +231,7 @@ async def init_db() -> None:
 
 
 async def db_one(sql: str, params: tuple = ()) -> aiosqlite.Row | None:
-    async with await connect_db() as db:
+    async with connect_db() as db:
         cursor = await db.execute(sql, params)
         row = await cursor.fetchone()
         await cursor.close()
@@ -232,7 +239,7 @@ async def db_one(sql: str, params: tuple = ()) -> aiosqlite.Row | None:
 
 
 async def db_all(sql: str, params: tuple = ()) -> list[aiosqlite.Row]:
-    async with await connect_db() as db:
+    async with connect_db() as db:
         cursor = await db.execute(sql, params)
         rows = await cursor.fetchall()
         await cursor.close()
@@ -240,7 +247,7 @@ async def db_all(sql: str, params: tuple = ()) -> list[aiosqlite.Row]:
 
 
 async def db_execute(sql: str, params: tuple = ()) -> None:
-    async with await connect_db() as db:
+    async with connect_db() as db:
         await db.execute(sql, params)
         await db.commit()
 
